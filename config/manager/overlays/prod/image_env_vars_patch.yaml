@@ -7,12 +7,12 @@
   path: /spec/template/spec/containers/0/env/-
   value:
     name: ICP_IDENTITY_PROVIDER_IMAGE
-    value: icr.io/cpopen/cpfs/icp-identity-provider:4.17.0
+    value: icr.io/cpopen/cpfs/icp-identity-provider:4.17.1
 - op: add
   path: /spec/template/spec/containers/0/env/-
   value:
     name: ICP_IDENTITY_MANAGER_IMAGE
-    value: icr.io/cpopen/cpfs/icp-identity-manager:4.17.0
+    value: icr.io/cpopen/cpfs/icp-identity-manager:4.17.1
 - op: add
   path: /spec/template/spec/containers/0/env/-
   value:

@@ -26,18 +26,18 @@ global:
 #   - tenant1
 #   - tenant2
 operator:
-  imageTag: "4.18.4"
+  imageTag: "4.18.5"
 operands:
   platformIdentityProvider:
-    imageTag: "4.18.4"
+    imageTag: "4.18.5"
   platformAuthService:
-    imageTag: "4.18.4"
+    imageTag: "4.18.5"
   platformIdentityManagement:
-    imageTag: "4.18.4"
+    imageTag: "4.18.5"
   imInitContainer:
-    imageTag: "4.18.4"
+    imageTag: "4.18.5"
   imDBMigrator:
-    imageTag: "4.18.4"
+    imageTag: "4.18.5"
 #common ui specific
 # Enabling this sets WATCH_NAMESPACE to look for namespace-scope ConfigMap for
 # the list of namespaces. Disabling generates the comma-separated list based upon

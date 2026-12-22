@@ -14,5 +14,5 @@
 package version
 
 var (
-	Version = "4.18.5"
+	Version = "4.18.6"
 )

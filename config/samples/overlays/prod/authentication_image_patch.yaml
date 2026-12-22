@@ -5,16 +5,16 @@ metadata:
 spec:
   authService:
     imageRegistry: icr.io/cpopen/cpfs
-    imageTag: 4.18.5
+    imageTag: 4.18.6
   clientRegistration:
     imageRegistry: icr.io/cpopen/cpfs
-    imageTag: 4.18.5
+    imageTag: 4.18.6
   identityManager:
     imageRegistry: icr.io/cpopen/cpfs
-    imageTag: 4.18.5
+    imageTag: 4.18.6
   identityProvider:
     imageRegistry: icr.io/cpopen/cpfs
-    imageTag: 4.18.5
+    imageTag: 4.18.6
   initMongodb:
     imageRegistry: icr.io/cpopen/cpfs
-    imageTag: 4.18.5
+    imageTag: 4.18.6

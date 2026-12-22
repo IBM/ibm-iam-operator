@@ -27,7 +27,7 @@ For more information about the available IBM Cloud Platform Common Services, see
 
 ## Operator versions
 
-- 4.18.5
+- 4.18.6
 
 ## Prerequisites
 

@@ -96,12 +96,15 @@ func (r *ClientReconciler) createClientRegistration(ctx context.Context, client 
 func (r *ClientReconciler) getClientRegistration(ctx context.Context, client *oidcsecurityv1.Client, servicesNamespace string) (response *http.Response, err error) {
 	log := logf.FromContext(ctx).V(1)
 	var url, identityProviderURL string
+	if err = validateIdentifier("clientId", client.Spec.ClientId); err != nil {
+		return nil, NewOIDCClientRegistrationError(client.Spec.ClientId, http.MethodGet, err.Error(), nil)
+	}
 	identityProviderURL, err = r.getServiceURL(ctx, servicesNamespace, IdentityProviderURLKey)
 	if err != nil {
 		log.Error(err, "Tried to get identity provider url while getting client registration but failed")
 		return
 	}
-	url = strings.Join([]string{identityProviderURL, "v1", "auth", "registration", client.Spec.ClientId}, "/")
+	url = joinURLPath(identityProviderURL, "v1", "auth", "registration", client.Spec.ClientId)
 	response, err = r.invokeClientRegistrationAPI(ctx, servicesNamespace, http.MethodGet, url, nil)
 	if err != nil {
 		err = NewOIDCClientRegistrationError(
@@ -130,13 +133,24 @@ func (r *ClientReconciler) updateClientRegistration(ctx context.Context, client 
 	if err != nil {
 		return
 	}
+	if err = validateIdentifier("clientId", client.Spec.ClientId); err != nil {
+		return nil, NewOIDCClientRegistrationError(client.Spec.ClientId, http.MethodPut, err.Error(), nil)
+	}
+	if string(clientCreds.ClientID) != client.Spec.ClientId {
+		return nil, NewOIDCClientRegistrationError(
+			client.Spec.ClientId,
+			http.MethodPut,
+			"the Secret's CLIENT_ID does not match the Client's clientId",
+			nil,
+		)
+	}
 	payload := r.generateClientRegistrationPayload(client, clientCreds)
 	identityProviderURL, err = r.getServiceURL(ctx, servicesNamespace, IdentityProviderURLKey)
 	if err != nil {
 		log.Error(err, "Tried to get identity provider url while getting client registration but failed")
 		return
 	}
-	url = strings.Join([]string{identityProviderURL, "v1", "auth", "registration", string(clientCreds.ClientID)}, "/")
+	url = joinURLPath(identityProviderURL, "v1", "auth", "registration", client.Spec.ClientId)
 	response, err = r.invokeClientRegistrationAPI(ctx, servicesNamespace, http.MethodPut, url, payload)
 	if err == nil && response.Status != "200 OK" {
 		return nil, NewOIDCClientRegistrationError(
@@ -165,6 +179,9 @@ func (r *ClientReconciler) deleteClientRegistration(ctx context.Context, client 
 	if clientId == "" {
 		return nil, nil
 	}
+	if err = validateIdentifier("clientId", clientId); err != nil {
+		return nil, NewOIDCClientRegistrationError(clientId, http.MethodDelete, err.Error(), nil)
+	}
 
 	var url, identityProviderURL string
 	identityProviderURL, err = r.getServiceURL(ctx, servicesNamespace, IdentityProviderURLKey)
@@ -172,7 +189,7 @@ func (r *ClientReconciler) deleteClientRegistration(ctx context.Context, client 
 		log.Error(err, "Tried to get identity provider url while getting client registration but failed")
 		return
 	}
-	url = strings.Join([]string{identityProviderURL, "v1", "auth", "registration", clientId}, "/")
+	url = joinURLPath(identityProviderURL, "v1", "auth", "registration", clientId)
 	response, err = r.invokeClientRegistrationAPI(ctx, servicesNamespace, http.MethodDelete, url, nil)
 	defer func() {
 		if response != nil {

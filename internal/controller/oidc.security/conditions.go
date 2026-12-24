@@ -32,6 +32,9 @@ const (
 	MessageClientSuccessful                   = "OIDC client registration successful"
 	MessageCreateClientFailed                 = "OIDC client registration create failed"
 	MessageCreateZenRegistrationFailed        = "Registration of the Zen Instance failed"
+	MessageInvalidClientSpec                  = "The Client has an invalid clientId, zenInstanceId, or redirect URI, or its Secret has an invalid CLIENT_ID"
+	MessageClientIdConflict                   = "The clientId is already in use by an older Client"
+	MessageZenInstanceIdConflict              = "The zenInstanceId is already in use by an older Client"
 	MessageUnknown                     string = "Unexpected error occurred while processing the request"
 
 	ReasonCreateClientSuccessful             = "CreateClientSuccessful"
@@ -41,8 +44,25 @@ const (
 	ReasonGetClientFailed                    = "GetClientFailed"
 	ReasonDeleteClientFailed                 = "DeleteClientFailed"
 	ReasonCreateZenRegistrationFailed        = "CreateZenRegistrationFailed"
+	ReasonInvalidClientSpec                  = "InvalidClientSpec"
+	ReasonClientIdConflict                   = "ClientIdConflict"
+	ReasonZenInstanceIdConflict              = "ZenInstanceIdConflict"
 	ReasonUnknown                     string = "Unknown"
 )
+
+// writeRejectedCondition marks the Client as not Ready for a reason that is fixed and independent of any remote
+// response, then writes a matching Warning event. Neither contains tenant-supplied values.
+func (r *ClientReconciler) writeRejectedCondition(ctx context.Context, clientCR *oidcsecurityv1.Client, reason, message string) (statusUpdateErr error) {
+	meta.SetStatusCondition(&clientCR.Status.Conditions, metav1.Condition{
+		Type:    oidcsecurityv1.ClientConditionReady,
+		Status:  metav1.ConditionFalse,
+		Reason:  reason,
+		Message: message,
+	})
+	statusUpdateErr = r.Client.Status().Update(ctx, clientCR)
+	r.Recorder.Event(clientCR, corev1.EventTypeWarning, reason, message)
+	return
+}
 
 // writeErrorConditionsAndEvents updates a Client CR's`.status.conditions` and writes an event related to the outcome.
 // It is a no-op if err is nil.

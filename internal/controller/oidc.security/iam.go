@@ -82,7 +82,7 @@ func getTokenInfoFromResponse(response *http.Response) (tokenInfo *TokenInfo, er
 
 	// If the first character is not a '{', we do not have a valid JSON response
 	if r != '{' {
-		return nil, fmt.Errorf("failed to get token info: %s", string(bodyBytes))
+		return nil, fmt.Errorf("failed to get token info: response was not a JSON object")
 	}
 	tokenDecoder := json.NewDecoder(buf)
 	if err = tokenDecoder.Decode(tokenInfo); err != nil {
@@ -107,7 +107,7 @@ func (r *ClientReconciler) getAuthnTokens(ctx context.Context, client *oidcsecur
 	var requestURL, grantType, tokenType string
 	var defaultAdminUser, defaultAdminPassword []byte
 	var clientCreds *ClientCredentials
-	payload := []byte("scope=openid")
+	var payload []byte
 	requestURLSplit := []string{identityProviderURL, "v1", "auth"}
 	if client.IsCPClientCredentialsEnabled() {
 		tokenType = "token"
@@ -123,8 +123,9 @@ func (r *ClientReconciler) getAuthnTokens(ctx context.Context, client *oidcsecur
 			}
 			clientCreds = nil
 		}()
-		payload = fmt.Appendf(payload, "&grant_type=%s&client_id=%s&client_secret=%s", grantType, clientCreds.ClientID, clientCreds.ClientSecret)
+		payload = buildTokenPayload(grantType, "client_id", clientCreds.ClientID, "client_secret", clientCreds.ClientSecret)
 		defer func() {
+			common.Scrub(payload)
 			payload = nil
 		}()
 	} else {
@@ -134,10 +135,10 @@ func (r *ClientReconciler) getAuthnTokens(ctx context.Context, client *oidcsecur
 		if err != nil {
 			return
 		}
-		payload = fmt.Appendf(payload, "&grant_type=%s&username=%s&password=%s", grantType, defaultAdminUser, defaultAdminPassword)
+		payload = buildTokenPayload(grantType, "username", defaultAdminUser, "password", defaultAdminPassword)
 		defer func() {
 			common.Scrub(defaultAdminUser)
-			defaultAdminPassword = nil
+			defaultAdminUser = nil
 			common.Scrub(defaultAdminPassword)
 			defaultAdminPassword = nil
 			common.Scrub(payload)
@@ -205,6 +206,40 @@ func (r *ClientReconciler) getAuthnTokens(ctx context.Context, client *oidcsecur
 	return
 }
 
+// appendFormEscaped appends src to dst percent-encoded as in an application/x-www-form-urlencoded body. It works on
+// bytes so that no copy of src is made in an immutable string.
+func appendFormEscaped(dst, src []byte) []byte {
+	const hexDigits = "0123456789ABCDEF"
+	for _, c := range src {
+		switch {
+		case 'a' <= c && c <= 'z', 'A' <= c && c <= 'Z', '0' <= c && c <= '9', c == '-', c == '_', c == '.', c == '~':
+			dst = append(dst, c)
+		case c == ' ':
+			dst = append(dst, '+')
+		default:
+			dst = append(dst, '%', hexDigits[c>>4], hexDigits[c&0x0f])
+		}
+	}
+	return dst
+}
+
+// buildTokenPayload creates the form-encoded body of a token request with two caller-supplied credential fields. Its
+// capacity is allocated up front so that appending never leaves an unscrubbed copy of the credentials behind.
+func buildTokenPayload(grantType, key1 string, val1 []byte, key2 string, val2 []byte) []byte {
+	payload := make([]byte, 0, 128+len(grantType)+len(key1)+len(key2)+3*(len(val1)+len(val2)))
+	payload = append(payload, "scope=openid&grant_type="...)
+	payload = append(payload, grantType...)
+	payload = append(payload, '&')
+	payload = append(payload, key1...)
+	payload = append(payload, '=')
+	payload = appendFormEscaped(payload, val1)
+	payload = append(payload, '&')
+	payload = append(payload, key2...)
+	payload = append(payload, '=')
+	payload = appendFormEscaped(payload, val2)
+	return payload
+}
+
 // GetHTTPClient handles boilerplate of creating an http.Client configured for TLS using the Common Services CA
 // certificate.
 func (r *ClientReconciler) GetHTTPClient(caCert []byte) (httpClient *http.Client, err error) {
@@ -235,7 +270,12 @@ func (r *ClientReconciler) invokeIamApi(ctx context.Context, client *oidcsecurit
 		return
 	}
 	bearer := strings.Join([]string{"Bearer ", string(tokenInfo.AccessToken)}, "")
-	request, _ := http.NewRequest(requestType, requestURL, bytes.NewBuffer([]byte(payload)))
+	request, err := http.NewRequest(requestType, requestURL, bytes.NewBuffer([]byte(payload)))
+	if err != nil {
+		common.Scrub(tokenInfo.AccessToken)
+		tokenInfo.AccessToken = nil
+		return nil, fmt.Errorf("failed to create IAM API request: %w", err)
+	}
 	request.Header.Set("Content-Type", "application/json")
 	request.Header.Set("Authorization", bearer)
 	request.Header.Set("Accept", "application/json")

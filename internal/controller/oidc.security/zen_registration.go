@@ -44,6 +44,9 @@ func (r *ClientReconciler) getZenInstanceRegistration(ctx context.Context, clien
 	if clientCR.Spec.ZenInstanceId == "" {
 		return nil, fmt.Errorf("Zen instance id is required to query a Zen instance")
 	}
+	if err = validateIdentifier("zenInstanceId", clientCR.Spec.ZenInstanceId); err != nil {
+		return nil, err
+	}
 
 	var identityManagementURL string
 	identityManagementURL, err = r.getServiceURL(ctx, servicesNamespace, IdentityManagementURLKey)
@@ -51,8 +54,7 @@ func (r *ClientReconciler) getZenInstanceRegistration(ctx context.Context, clien
 		log.Error(err, "Tried to get identity provider url while getting client registration but failed")
 		return
 	}
-	requestURLSplit := []string{identityManagementURL, "identity", "api", "v1", "zeninstance", clientCR.Spec.ZenInstanceId}
-	requestURL := strings.Join(requestURLSplit, "/")
+	requestURL := joinURLPath(identityManagementURL, "identity", "api", "v1", "zeninstance", clientCR.Spec.ZenInstanceId)
 
 	response, err = r.invokeIamApi(ctx, clientCR, http.MethodGet, requestURL, "", servicesNamespace)
 	switch v := err.(type) {
@@ -95,11 +97,12 @@ func (r *ClientReconciler) getZenInstanceRegistration(ctx context.Context, clien
 			}
 			return zenInstance, nil
 		}
+		log.V(1).Info("Zen instance query failed", "status", response.Status, "body", truncate(buf.String()))
 		return nil, NewZenClientRegistrationError(
 			clientCR.Spec.ClientId,
 			http.MethodGet,
 			clientCR.Spec.ZenInstanceId,
-			fmt.Sprintf("An error occurred while querying the zen instance: Status:%s Msg:%s", response.Status, buf.String()),
+			fmt.Sprintf("An error occurred while querying the zen instance: Status:%s", response.Status),
 			response,
 		)
 	}
@@ -119,6 +122,9 @@ func (r *ClientReconciler) unregisterZenInstance(ctx context.Context, clientCR *
 	if clientCR.Spec.ZenInstanceId == "" {
 		return fmt.Errorf("Zen instance id is required to delete a Zen instance registration")
 	}
+	if err = validateIdentifier("zenInstanceId", clientCR.Spec.ZenInstanceId); err != nil {
+		return err
+	}
 
 	var identityManagementURL string
 	identityManagementURL, err = r.getServiceURL(ctx, servicesNamespace, IdentityManagementURLKey)
@@ -126,8 +132,7 @@ func (r *ClientReconciler) unregisterZenInstance(ctx context.Context, clientCR *
 		log.Error(err, "Tried to get identity provider url while getting client registration but failed")
 		return
 	}
-	requestURLSplit := []string{identityManagementURL, "identity", "api", "v1", "zeninstance", clientCR.Spec.ZenInstanceId}
-	requestURL := strings.Join(requestURLSplit, "/")
+	requestURL := joinURLPath(identityManagementURL, "identity", "api", "v1", "zeninstance", clientCR.Spec.ZenInstanceId)
 	response, err := r.invokeIamApi(ctx, clientCR, http.MethodDelete, requestURL, "", servicesNamespace)
 	switch v := err.(type) {
 	case *OIDCClientRegistrationError:
@@ -155,7 +160,8 @@ func (r *ClientReconciler) unregisterZenInstance(ctx context.Context, clientCR *
 		buf := new(bytes.Buffer)
 		buf.ReadFrom(response.Body)
 
-		return fmt.Errorf("an error occurred while deleting the Zen instance registration: Status:%s Msg:%s", response.Status, buf.String())
+		log.V(1).Info("Zen instance registration deletion failed", "status", response.Status, "body", truncate(buf.String()))
+		return fmt.Errorf("an error occurred while deleting the Zen instance registration: Status:%s", response.Status)
 	}
 
 	return fmt.Errorf("no response was received from query of Zen instance %s", clientCR.Spec.ZenInstanceId)
@@ -164,6 +170,9 @@ func (r *ClientReconciler) unregisterZenInstance(ctx context.Context, clientCR *
 // registerZenInstance registers a Zen instance with the ID Management API.
 func (r *ClientReconciler) registerZenInstance(ctx context.Context, clientCR *oidcsecurityv1.Client, clientCreds *ClientCredentials, servicesNamespace string) (err error) {
 	log := logf.FromContext(ctx)
+	if err = validateIdentifier("zenInstanceId", clientCR.Spec.ZenInstanceId); err != nil {
+		return err
+	}
 	payloadJSON := map[string]interface{}{
 		"clientId":       clientCR.Spec.ClientId,
 		"clientSecret":   string(clientCreds.ClientSecret),
@@ -211,7 +220,7 @@ func (r *ClientReconciler) registerZenInstance(ctx context.Context, clientCR *oi
 	//Determine error and report
 	buf := new(bytes.Buffer)
 	buf.ReadFrom(response.Body)
-	errorMsg := buf.String()
-	err = fmt.Errorf("an error occurred while registering the Zen instance: Status:%s Msg:%s", response.Status, errorMsg)
+	log.V(1).Info("Zen instance registration failed", "status", response.Status, "body", truncate(buf.String()))
+	err = fmt.Errorf("an error occurred while registering the Zen instance: Status:%s", response.Status)
 	return
 }

@@ -20,7 +20,6 @@ import (
 	"context"
 	"maps"
 	"reflect"
-	"strconv"
 	"strings"
 	"time"
 
@@ -126,7 +125,9 @@ func (r *ClientReconciler) Reconcile(rootCtx context.Context, req ctrl.Request) 
 		r.confirmAuthenticationIsReady,
 		r.addFinalizer,
 		r.handleDeletion,
+		r.validateClientSpec,
 		r.ensureSecretAndClientIdSet,
+		r.ensureRegistrationOwnership,
 		r.processOidcRegistration,
 		r.annotateServiceAccount,
 		r.processZenRegistration,
@@ -275,6 +276,67 @@ func (r *ClientReconciler) handleDeletion(ctx context.Context, req ctrl.Request)
 	return subreconciler.DoNotRequeue()
 }
 
+// validateClientSpec rejects Clients whose tenant-supplied values could alter the privileged requests the operator
+// makes on their behalf or the shared platform-identity-provider ServiceAccount: the client ID, the Zen instance ID,
+// and the redirect URIs.
+func (r *ClientReconciler) validateClientSpec(ctx context.Context, req ctrl.Request) (result *ctrl.Result, err error) {
+	reqLogger := logf.FromContext(ctx)
+
+	clientCR := &oidcsecurityv1.Client{}
+	if result, err = r.getLatestClient(ctx, req, clientCR); subreconciler.ShouldHaltOrRequeue(result, err) {
+		return
+	}
+
+	if err = validateClientSpecFields(clientCR); err != nil {
+		reqLogger.Error(err, "Client spec is invalid; not reconciling")
+		if err = r.writeRejectedCondition(ctx, clientCR, ReasonInvalidClientSpec, MessageInvalidClientSpec); err != nil {
+			reqLogger.Error(err, "Failed to write status to Client")
+			return subreconciler.RequeueWithError(err)
+		}
+		return subreconciler.DoNotRequeue()
+	}
+
+	return subreconciler.ContinueReconciling()
+}
+
+// ensureRegistrationOwnership stops a Client from touching an OIDC client or Zen instance registration that belongs to
+// an older Client with the same client ID or Zen instance ID in another namespace. A rejected Client is requeued with a
+// delay so that it can take over if the older Client is deleted.
+func (r *ClientReconciler) ensureRegistrationOwnership(ctx context.Context, req ctrl.Request) (result *ctrl.Result, err error) {
+	reqLogger := logf.FromContext(ctx)
+
+	clientCR := &oidcsecurityv1.Client{}
+	if result, err = r.getLatestClient(ctx, req, clientCR); subreconciler.ShouldHaltOrRequeue(result, err) {
+		return
+	}
+
+	conflicts := []struct {
+		get             func(*oidcsecurityv1.Client) string
+		reason, message string
+	}{
+		{clientIdOf, ReasonClientIdConflict, MessageClientIdConflict},
+		{zenInstanceIdOf, ReasonZenInstanceIdConflict, MessageZenInstanceIdConflict},
+	}
+	for _, c := range conflicts {
+		var owns bool
+		if owns, err = r.ownsIdentifier(ctx, clientCR, c.get); err != nil {
+			reqLogger.Error(err, "Failed to determine whether Client owns its identifiers")
+			return subreconciler.RequeueWithError(err)
+		}
+		if owns {
+			continue
+		}
+		reqLogger.Info("Client identifier is owned by an older Client; not reconciling", "reason", c.reason)
+		if err = r.writeRejectedCondition(ctx, clientCR, c.reason, c.message); err != nil {
+			reqLogger.Error(err, "Failed to write status to Client")
+			return subreconciler.RequeueWithError(err)
+		}
+		return subreconciler.RequeueWithDelay(wait.Jitter(baseAuthenticationWaitTime, 1.0))
+	}
+
+	return subreconciler.ContinueReconciling()
+}
+
 // ensureSecretAndClientIdSet checks a Client CR to be sure that its corresponding Secret containing the client ID and
 // client secret has been created and that the ID on the CR itself has been set to match the value in the Secret.
 func (r *ClientReconciler) ensureSecretAndClientIdSet(ctx context.Context, req ctrl.Request) (result *ctrl.Result, err error) {
@@ -338,6 +400,16 @@ func (r *ClientReconciler) ensureSecretAndClientIdSet(ctx context.Context, req c
 	}
 
 	secretClientId := string(secret.Data["CLIENT_ID"])
+	if secretClientId != "" {
+		if err = validateIdentifier("CLIENT_ID", secretClientId); err != nil {
+			reqLogger.Error(err, "Secret has an invalid CLIENT_ID; not reconciling", "secretName", clientCR.Spec.Secret)
+			if err = r.writeRejectedCondition(ctx, clientCR, ReasonInvalidClientSpec, MessageInvalidClientSpec); err != nil {
+				reqLogger.Error(err, "Failed to write status to Client")
+				return subreconciler.RequeueWithError(err)
+			}
+			return subreconciler.DoNotRequeue()
+		}
+	}
 	if clientCR.Spec.ClientId != secretClientId {
 		clientCR.Spec.ClientId = string(secret.Data["CLIENT_ID"])
 		if err = r.Update(ctx, clientCR); err != nil {
@@ -467,7 +539,14 @@ func (r *ClientReconciler) annotateServiceAccount(ctx context.Context, req ctrl.
 		changed = true
 	}
 	for i := 0; i < len(redirectURIs); i++ {
-		key := "serviceaccounts.openshift.io/oauth-redirecturi." + clientName + strconv.Itoa(i)
+		// Earlier versions keyed annotations by Client name alone; migrate an annotation that is identical to what
+		// this Client would write.
+		legacyKey := legacyRedirectAnnotationKey(clientName, i)
+		if value, found := serviceAccount.Annotations[legacyKey]; found && value == redirectURIs[i] {
+			delete(serviceAccount.Annotations, legacyKey)
+			changed = true
+		}
+		key := redirectAnnotationKey(clientCR.Namespace, clientName, i)
 		if value, found := serviceAccount.Annotations[key]; !found || value != redirectURIs[i] {
 			serviceAccount.Annotations[key] = redirectURIs[i]
 			changed = true
@@ -662,7 +741,13 @@ func (r *ClientReconciler) finalizeClient(ctx context.Context, req ctrl.Request)
 		return subreconciler.RequeueWithError(err)
 	}
 
-	if clientCR.Spec.ZenInstanceId != "" {
+	// Registrations are only deleted when the identifier is valid and this Client is its owner; otherwise the
+	// registration belongs to someone else (or was never made) and the Client must still be deletable.
+	ownsZenInstance, err := r.canDeleteRegistration(ctx, clientCR, "zenInstanceId", zenInstanceIdOf)
+	if err != nil {
+		return subreconciler.RequeueWithError(err)
+	}
+	if clientCR.Spec.ZenInstanceId != "" && ownsZenInstance {
 		reqLogger.Info("Client has a zenInstanceId, attempt to delete the matching Zen instance")
 		err = r.unregisterZenInstance(ctx, clientCR, servicesNamespace)
 		if err != nil {
@@ -670,6 +755,8 @@ func (r *ClientReconciler) finalizeClient(ctx context.Context, req ctrl.Request)
 			return subreconciler.RequeueWithError(err)
 		}
 		reqLogger.Info("Zen instance registration deletion succeeded", "ZenInstanceId", clientCR.Spec.ZenInstanceId)
+	} else if clientCR.Spec.ZenInstanceId != "" {
+		reqLogger.Info("Skipping Zen instance deletion; zenInstanceId is invalid or owned by another Client")
 	}
 
 	reqLogger.Info("Deleting annotations from platform-identity-provider ServiceAccount")
@@ -677,6 +764,14 @@ func (r *ClientReconciler) finalizeClient(ctx context.Context, req ctrl.Request)
 		return subreconciler.RequeueWithError(err)
 	}
 
+	ownsClientId, err := r.canDeleteRegistration(ctx, clientCR, "clientId", clientIdOf)
+	if err != nil {
+		return subreconciler.RequeueWithError(err)
+	}
+	if !ownsClientId {
+		reqLogger.Info("Skipping OIDC client registration deletion; clientId is invalid or owned by another Client")
+		return subreconciler.ContinueReconciling()
+	}
 	reqLogger.Info("Attempting deletion of the OIDC client registration")
 	_, err = r.deleteClientRegistration(ctx, clientCR, servicesNamespace)
 	if err != nil {
@@ -685,6 +780,16 @@ func (r *ClientReconciler) finalizeClient(ctx context.Context, req ctrl.Request)
 	reqLogger.Info("Client registration successfully deleted")
 
 	return subreconciler.ContinueReconciling()
+}
+
+// canDeleteRegistration returns true if the identifier selected by get is valid (or empty) and owned by clientCR.
+func (r *ClientReconciler) canDeleteRegistration(ctx context.Context, clientCR *oidcsecurityv1.Client, field string, get func(*oidcsecurityv1.Client) string) (bool, error) {
+	if id := get(clientCR); id != "" {
+		if err := validateIdentifier(field, id); err != nil {
+			return false, nil
+		}
+	}
+	return r.ownsIdentifier(ctx, clientCR, get)
 }
 
 func isDeploymentConditionTrue(conditions []v1.DeploymentCondition, conditionType v1.DeploymentConditionType) bool {
@@ -851,9 +956,15 @@ func (r *ClientReconciler) removeAnnotationFromSA(ctx context.Context, req ctrl.
 
 	changed := false
 	for i := 0; i < len(redirectURIs); i++ {
-		key := "serviceaccounts.openshift.io/oauth-redirecturi." + clientName + strconv.Itoa(i)
+		key := redirectAnnotationKey(clientCR.Namespace, clientName, i)
 		if _, found := serviceAccount.Annotations[key]; found {
 			delete(serviceAccount.Annotations, key)
+			changed = true
+		}
+		// Only remove a legacy annotation that is identical to this Client's URI so another Client's is untouched.
+		legacyKey := legacyRedirectAnnotationKey(clientName, i)
+		if value, found := serviceAccount.Annotations[legacyKey]; found && value == redirectURIs[i] {
+			delete(serviceAccount.Annotations, legacyKey)
 			changed = true
 		}
 	}
